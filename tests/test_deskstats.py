@@ -69,7 +69,7 @@ def test_stats_page_draws_the_new_charts_and_stays_inert(tmp_path):
     store = Store(str(tmp_path / "t.db"))
     cid = add(store, NOW - DAY, host="192.168.50.12")
     close(store, cid, NOW - DAY + HOUR, "false_positive")
-    page = ui.render_stats(store, None, Assets({"192.168.50.12": {"name": "<b>printer</b>"}}))[1]
+    page = ui.render_stats(store, None, Assets({"192.168.50.12": {"name": "<b>printer</b>"}}), now=NOW)[1]
     for heading in ("Cases a day", "Open backlog at the end of each day", "Time to a disposition",
                     "When cases arrive", "Busiest devices", "Busiest detectors", "All time", "Judge scorecard (shadow)"):
         assert heading in page, heading
@@ -132,4 +132,4 @@ def test_judge_closes_are_their_own_bucket_not_undecided(tmp_path):
     disp = deskstats.dispositions(store.db, now=NOW)
     assert disp["judge"] == 1 and disp[""] == 0 and disp["benign_expected"] == 0
     assert deskstats.waits(store.db, now=NOW)["undecided"] == 0
-    assert "closed by the judge" in ui.render_stats(store)[1]
+    assert "closed by the judge" in ui.render_stats(store, now=NOW)[1]
