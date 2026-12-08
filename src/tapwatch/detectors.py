@@ -2843,10 +2843,15 @@ class FeedSilence(Detector):
     2026-10-17: the router's syslog target changed and nothing arrived for 18.6 h without a case.
     Severity 4 (an alert, and a pop-up) for the feeds the rules depend on most: Zeek, the Windows sockets
     and Sysmon. The snapshots and the WSL feeds are plumbing and score 3.
+
+    A feed that stays silent is reported again every `remind` seconds (config `remind_hours`, default 24; 0
+    turns reminders off), and a reminder is severity 4 whatever the feed's own severity, so it alerts. Measured
+    2026-11-29..12-07: R2's wired port lost its link, the router's syslog went to an address nobody held, and
+    the one severity-3 case sat in the digest for eight days while the router feed was dead.
     """
 
     name = "feed_silence"
-    PERSIST: ClassVar[tuple[str, ...]] = ("armed", "last", "silent", "_last_tick")
+    PERSIST: ClassVar[tuple[str, ...]] = ("armed", "last", "silent", "_last_tick", "reported")
     AWAY = 120  # seconds between ticks beyond which the monitor itself was asleep or stopped
     ROUTER: ClassVar[tuple[int, int]] = (1800, 3)   # the router syslog's heartbeat, once armed
     ZEEK: ClassVar[dict[str, tuple[int, int]]] = {"conn": (1200, 4), "dns": (1200, 4)}
@@ -2856,12 +2861,14 @@ class FeedSilence(Detector):
                                                    "bpf_connections": (3600, 3), "host_addresses": (1800, 3)}
 
     def __init__(self, expected: dict[str, tuple[float, int]], host: str = "this PC", started: float | None = None,
-                 clock=time.time, router: tuple[float, int] | None = ROUTER):
+                 clock=time.time, router: tuple[float, int] | None = ROUTER, remind: float = 24 * 3600):
         self.expected = dict(expected)   # feed key -> (longest allowed silence in seconds, severity)
         self.host, self.clock = host, clock
         self.started = clock() if started is None else started
         self.last: dict[str, float] = {}   # feed key -> when its last row arrived
         self.silent: set[str] = set()
+        self.reported: dict[str, float] = {}   # feed key -> when its silence was last reported (case or reminder)
+        self.remind = remind                    # seconds between reminders while a feed stays silent; 0: never
         self._last_tick: float | None = None
         self.armed: set[str] = set()   # feeds expected once seen (the router syslog): persisted, so a restart keeps them
         self.router = router           # its limit and severity from config (feed_silence minutes/ignore); None: ignored
@@ -2900,6 +2907,7 @@ class FeedSilence(Detector):
         if key in self.expected:
             self.last[key] = self.clock()
             self.silent.discard(key)  # resumed: the next silence is a new case
+            self.reported.pop(key, None)
         return []
 
     def tick(self, now: float) -> list[Case]:
@@ -2910,25 +2918,45 @@ class FeedSilence(Detector):
             for key in self.last:
                 if self.last[key] <= self._last_tick:   # rows that arrived after the gap (a restart's first minute) stay put
                     self.last[key] += shift
+            for key in self.reported:   # the reminder clock skips the time away too
+                if self.reported[key] <= self._last_tick:
+                    self.reported[key] += shift
         self._last_tick = now
-        gone: dict[str, list[tuple]] = {}  # source tag -> (name, severity, since, never seen, limit, source words)
+        # (source tag, reminder?) -> (name, severity, since, never seen, limit, source words)
+        gone: dict[tuple[str, bool], list[tuple]] = {}
         for key, (limit, severity) in self.expected.items():
             since = self.last.get(key, self.started)   # seen: its last row (shifted for time away); never: our start
-            if key in self.silent or now - since < limit:
+            if key in self.silent:
+                # still silent: remind once `remind` has passed since the last report (state saved before reminders
+                # existed has no report time: the clock starts now)
+                if not self.remind or now - self.reported.setdefault(key, now) < self.remind:
+                    continue
+                reminder = True
+            elif now - since < limit:
                 continue
-            self.silent.add(key)
+            else:
+                reminder = False
+                self.silent.add(key)
+            self.reported[key] = now
             name, tag, where = self.describe(key)
-            gone.setdefault(tag, []).append((name, severity, since, key not in self.last and key not in self.armed, limit, where))
+            gone.setdefault((tag, reminder), []).append(
+                (name, severity, since, key not in self.last and key not in self.armed, limit, where))
         out = []
-        for tag, feeds in gone.items():
+        for (tag, reminder), feeds in gone.items():
             feeds.sort(key=lambda f: (-f[1], f[0]))  # the feed that matters most leads: it is the case's key
-            out.append(Case(self.name, self.host, now,
-                            "A log feed has stopped arriving" if len(feeds) == 1 else "Log feeds have stopped arriving",
-                            {"source": "monitor", "feeds": [f[0] for f in feeds], "from": feeds[0][5],
-                             "silent_minutes": round((now - min(f[2] for f in feeds)) / 60),
-                             "limit_minutes": round(min(f[4] for f in feeds) / 60),
-                             "never_seen": all(f[3] for f in feeds), "dedupe": f"{tag}:{feeds[0][0]}"},
-                            [f"{tag}:{f[0]}" for f in feeds], base_severity=max(f[1] for f in feeds)))
+            one = len(feeds) == 1
+            title = (("A log feed is still not arriving" if one else "Log feeds are still not arriving") if reminder
+                     else "A log feed has stopped arriving" if one else "Log feeds have stopped arriving")
+            silent_s = now - min(f[2] for f in feeds)
+            facts = {"source": "monitor", "feeds": [f[0] for f in feeds], "from": feeds[0][5],
+                     "silent_minutes": round(silent_s / 60), "limit_minutes": round(min(f[4] for f in feeds) / 60),
+                     "never_seen": all(f[3] for f in feeds), "dedupe": f"{tag}:{feeds[0][0]}"}
+            severity = max(f[1] for f in feeds)
+            if reminder:
+                facts.update(reminder=True, silent_hours=round(silent_s / 3600, 1))
+                severity = max(severity, 4)   # a feed dead this long is worth an alert, whatever it usually scores
+            out.append(Case(self.name, self.host, now, title, facts, [f"{tag}:{f[0]}" for f in feeds],
+                            base_severity=severity))
         return out
 
 
@@ -3011,7 +3039,7 @@ def build(cfg: dict, ioc_ips: set[str] | None = None, ioc_domains: set[str] | No
         router = None if "udm" in set(fs.get("ignore") or ()) else (
             (float(fs["minutes"]["udm"]) * 60, FeedSilence.ROUTER[1]) if "udm" in (fs.get("minutes") or {}) else FeedSilence.ROUTER)
         dets.append(FeedSilence(feed_expectations(cfg), host=(cfg.get("host_context") or {}).get("host") or "this PC",
-                                router=router))
+                                router=router, remind=float(fs.get("remind_hours", 24)) * 3600))
     if ioc_ips or ioc_domains:
         dets.insert(0, IOCMatch(ioc_ips or set(), ioc_domains or set(), ioc_labels))
     for det in dets:

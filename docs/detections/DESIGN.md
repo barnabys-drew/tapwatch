@@ -817,9 +817,12 @@ the same `HostDetector` base and `EndpointState`.
   queries are too sparse to watch. The router syslog (178 kept rows in two days) is watched through a heartbeat:
   the listener writes a `stats` row to udm.log each 10 minutes it heard the router; once R22 has seen one the feed is
   armed (persisted) and 30 minutes without one is a severity-3 case (2026-10-17: 18.6 h of silence went unnoticed). Config `detectors.feed_silence`:
-  `minutes: {feed: n}`, `ignore: [feed]`, `enabled: false`.
+  `minutes: {feed: n}`, `ignore: [feed]`, `remind_hours: n`, `enabled: false`.
+  A feed still silent is reported again every `remind_hours` (default 24, 0 for never), as severity 4 whatever
+  the feed's own severity, so the reminder alerts: 2026-11-29..12-07 the router feed was dead for eight days
+  behind a single severity-3 digest case (the sensor PC's wired port had lost its link).
 - **Baseline:** none; the limits are fixed and measured.
-- **Dedupe:** `feed_silence|pc|<agent>:<feed>`; one case per silence, re-armed by the next row.
+- **Dedupe:** `feed_silence|pc|<agent>:<feed>`; one case per silence plus a reminder each `remind_hours`, re-armed by the next row.
 - **FPs:** osquery or Zeek restarting on their own. Each is worth knowing; suppress per feed if not.
 - **Route:** severity 4 feeds ALERT (and the pop-up), severity 3 feeds DIGEST; code-only, no host context (the
   case is about tapwatch, not a connection; #427 was capped at digest by it before this was so), suppressible by the

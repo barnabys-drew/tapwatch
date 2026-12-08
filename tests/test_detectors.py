@@ -1886,6 +1886,45 @@ def test_feed_silence_watches_the_router_syslog_once_its_heartbeat_was_seen():
 
 
 
+def test_feed_silence_reminds_while_a_feed_stays_silent():
+    """2026-11-29..12-07: the router feed was dead for eight days behind one severity-3 digest case."""
+    from tapwatch.detectors import FeedSilence, decode, encode
+    from tapwatch.summarizer import Assets, summarize
+    now = [T0]
+    fs = FeedSilence({}, started=T0, clock=lambda: now[0], remind=24 * 3600)
+    fs.feed({"_type": "udm", "ts": T0, "kind": "stats", "counts": {"system": 200}})
+    def run(until):
+        out = []
+        while now[0] < until:
+            now[0] += 60
+            out += fs.tick(now[0])
+        return out
+    (first,) = run(T0 + 30 * 60)
+    assert first.base_severity == 3 and not first.facts.get("reminder")
+    assert run(T0 + 30 * 60 + 24 * 3600 - 60) == []                   # nothing more for a day
+    (again,) = run(T0 + 30 * 60 + 24 * 3600)
+    assert again.base_severity == 4 and again.facts["reminder"] and again.facts["silent_hours"] == 24.5
+    assert again.title == "A log feed is still not arriving" and again.key == first.key
+    assert "still not arriving, 24.5 hours after it stopped" in summarize(again, Assets())
+    assert run(T0 + 30 * 60 + 48 * 3600 - 60) == []
+    assert len(run(T0 + 30 * 60 + 48 * 3600)) == 1                     # and every day after
+    fs.feed({"_type": "udm", "ts": now[0], "kind": "stats", "counts": {"system": 1}})
+    assert run(now[0] + 29 * 60) == []                                 # resumed: re-armed, no reminder pending
+    assert not fs.reported
+    # state saved before reminders existed (no `reported`): the reminder clock starts at the first tick
+    old = {k: v for k, v in fs.snapshot().items() if k != "reported"}
+    old["silent"] = encode({"udm"})
+    old = {k: encode(v) if k != "silent" else v for k, v in old.items()}
+    later = FeedSilence({}, started=now[0], clock=lambda: now[0], remind=3600)
+    later.restore({k: decode(v) for k, v in old.items()})
+    t = now[0]
+    assert [c for m in range(1, 61) for c in later.tick(t + m * 60)] == []   # first tick starts the clock
+    assert len(later.tick(t + 61 * 60)) == 1
+    off = FeedSilence({}, started=T0, clock=lambda: now[0], remind=0)
+    off.restore({k: decode(v) for k, v in old.items()})
+    assert [c for m in range(1, 3 * 24 * 60) for c in off.tick(t + m * 60)] == []   # remind_hours: 0
+
+
 def test_feed_silence_keeps_counting_across_a_restart_and_shifts_out_downtime():
     import json
     """2026-10-20: the Linux connection feed went silent at 06:03 and the 06:40 restart gave it a fresh hour."""
