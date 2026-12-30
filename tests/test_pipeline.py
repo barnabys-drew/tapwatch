@@ -184,6 +184,106 @@ def test_follower_skips_history_but_reads_files_created_later(tmp_path):
     assert [r["ts"] for r in f.poll()] == [5]
 
 
+class Flaky:
+    """A file handle whose next `fail` reads raise what WSL's Windows-drive mount raised on 2026-12-29."""
+
+    def __init__(self, fh, after=0, fail=1):
+        self.fh, self.after, self.fail = fh, after, fail
+
+    def readline(self):
+        if self.after:
+            self.after -= 1
+        elif self.fail:
+            self.fail -= 1
+            raise OSError(12, "Cannot allocate memory")
+        return self.fh.readline()
+
+    def __getattr__(self, name):
+        return getattr(self.fh, name)
+
+
+def lines(*ts):
+    return "".join(json.dumps({"ts": t}) + "\n" for t in ts)
+
+
+def append(path, *ts):
+    with path.open("a") as fh:
+        fh.write(lines(*ts))
+
+
+def test_follower_survives_a_read_error_without_losing_or_repeating_a_line(tmp_path, caplog):
+    log, other = tmp_path / "conn.log", tmp_path / "dns.log"
+    log.write_text("")
+    other.write_text("")
+    f = zeek.Follower(tmp_path)
+    f.poll()
+    append(log, 1, 2, 3)
+    append(other, 9)
+    f._open[log].fh = Flaky(f._open[log].fh, after=2, fail=2)
+    with caplog.at_level("INFO", logger="tapwatch"):
+        assert [r["ts"] for r in f.poll()] == [1, 2, 9]      # what was read before the error, and the other log
+        assert f.poll() == []
+        assert [r["ts"] for r in f.poll()] == [3]
+        assert f.poll() == []
+    assert sum("can't read" in r.message for r in caplog.records) == 1      # said once, not each second
+    assert "again after 2 failed poll(s)" in caplog.text
+
+
+def test_follower_reads_the_rest_of_a_rotated_log_after_an_error(tmp_path):
+    log = tmp_path / "conn.log"
+    log.write_text(lines(1))
+    f = zeek.Follower(tmp_path, from_start=True)
+    f.poll()
+    append(log, 2)
+    log.rename(tmp_path / "conn.old")
+    log.write_text(lines(3))
+    f._open[log].fh = Flaky(f._open[log].fh)
+    assert f.poll() == []
+    assert [r["ts"] for r in f.poll()] == [2, 3]
+
+
+def test_an_error_while_checking_for_rotation_never_rereads_the_file(tmp_path, monkeypatch):
+    log = tmp_path / "conn.log"
+    log.write_text(lines(1, 2))
+    f = zeek.Follower(tmp_path, from_start=True)
+    assert len(f.poll()) == 2
+    append(log, 3)
+    real = zeek._read_head
+    monkeypatch.setattr(zeek, "_read_head", lambda *a: (_ for _ in ()).throw(OSError(12, "Cannot allocate memory")))
+    assert f.poll() == []
+    monkeypatch.setattr(zeek, "_read_head", real)
+    assert [r["ts"] for r in f.poll()] == [3]
+
+
+def test_follower_swaps_a_handle_that_stays_bad(tmp_path):
+    log = tmp_path / "conn.log"
+    log.write_text(lines(1))
+    f = zeek.Follower(tmp_path, from_start=True)
+    f.poll()
+    append(log, 2)
+    f._open[log].fh = Flaky(f._open[log].fh, fail=10**6)
+    assert [r["ts"] for _ in range(f.REOPEN_EVERY + 1) for r in f.poll()] == [2]
+    # the same when the log was rotated meanwhile: the unread end is given up, the new log is read
+    append(log, 3)
+    log.rename(tmp_path / "conn.old")
+    log.write_text(lines(4))
+    f._open[log].fh = Flaky(f._open[log].fh, fail=10**6)
+    assert [r["ts"] for _ in range(f.REOPEN_EVERY + 1) for r in f.poll()] == [4]
+
+
+def test_a_log_unreadable_at_start_is_not_read_from_the_top_later(tmp_path, monkeypatch):
+    log = tmp_path / "conn.log"
+    log.write_text(lines(1, 2))
+    f = zeek.Follower(tmp_path)
+    real = zeek.Path.open
+    monkeypatch.setattr(zeek.Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError(12, "Cannot allocate memory")))
+    assert f.poll() == []
+    monkeypatch.setattr(zeek.Path, "open", real)
+    assert f.poll() == []                                    # its history stays history
+    append(log, 3)
+    assert [r["ts"] for r in f.poll()] == [3]
+
+
 # ---------------------------------------------------------------------- eval
 
 def test_eval_reports_go_when_ai_cuts_noise_without_losing_bad_hosts(tmp_path, fake_jev):
@@ -710,3 +810,55 @@ def test_the_long_connection_case_learns_the_partner():
     notes = [n["text"] for n in p.store.notes(odd_id)]
     assert notes == [f"#{case_id} (takeover) checked this session: the other end is likely an unlabelled device on "
                      + "the office network"]
+
+
+def test_a_failed_digest_is_sent_again_later():
+    from calendar import timegm
+
+    from tapwatch.cli import DigestClock
+
+    def at(day, hour, minute=0):
+        return timegm((2026, 10, day, hour, minute, 0))
+
+    c = DigestClock(13)
+    assert c.due(at(13, 13))
+    c.retry(at(13, 13))
+    assert not c.due(at(13, 13, 14)) and c.due(at(13, 13, 15)) and not c.due(at(13, 13, 16))
+    assert c.due(at(14, 13))                                  # the next day is its own
+    late = DigestClock(23)
+    assert late.due(at(13, 23, 50))
+    late.retry(at(13, 23, 50))
+    assert late.due(at(14, 0, 5)) and not late.due(at(14, 1)) and late.due(at(14, 23))    # past midnight
+
+
+def test_the_run_loop_outlives_a_digest_that_cannot_be_sent(tmp_path, monkeypatch, caplog):
+    """2026-12-13 and 2026-12-22: the mail server hung up during the 07:00 digest and the sensor process ended."""
+    import argparse
+    import logging
+
+    from tapwatch import cli
+
+    class Clock(cli.DigestClock):
+        RETRY_S = 0
+
+    class P:
+        sends, detectors = 0, ()
+
+        def process(self, rec):
+            return []
+
+        def follow_this_pc(self):
+            pass
+
+        def send_digest(self):
+            self.sends += 1
+            if self.sends == 1:
+                raise RuntimeError("email: Connection unexpectedly closed")
+
+    monkeypatch.setattr(cli, "DigestClock", Clock)
+    monkeypatch.setattr(cli.zeek.Follower, "follow", lambda self, **k: iter([None] * 5))
+    p = P()
+    cli._run_loop(p, argparse.Namespace(zeek_dir=[str(tmp_path)]),
+                  {"digest_hour_utc": 0, "summaries": {"enabled": False}}, logging.getLogger("tapwatch"))
+    assert p.sends == 2                                       # failed, sent again, then done for the day
+    assert "could not send the daily digest" in caplog.text
