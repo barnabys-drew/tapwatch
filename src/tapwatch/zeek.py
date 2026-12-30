@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import logging
 import os
 import re
 import time
@@ -16,6 +17,8 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 from itertools import chain
 from pathlib import Path
+
+log = logging.getLogger("tapwatch")
 
 # file name -> record type the detectors understand
 LOG_TYPES = {"conn.log": "conn", "dns.log": "dns", "ssl.log": "ssl", "http.log": "http", "dhcp.log": "dhcp",
@@ -184,16 +187,19 @@ def _replaced(cur: _Open, path: Path, st: os.stat_result) -> bool:
     from our handle's, the path has moved on. Zeek logs open with a `#open` stamp and osquery lines with a calendar
     time, so two different files share a start only if they hold the same first records. The inode number is only a
     hint to look, and the answer only while the file is still empty: drvfs also changes a new file's st_ino a poll
-    after the rotation (measured the same day), which on its own made the follower read the new file twice."""
+    after the rotation (measured the same day), which on its own made the follower read the new file twice.
+
+    A read that fails says nothing about which file it is, so the error is the caller's (it tries again next poll).
+    Calling it "replaced" would read the same file again from the top."""
+    if len(cur.head) < HEAD_BYTES:
+        cur.head = _read_head(cur.fh)   # grown since we opened it: learn more of its start
+    if not cur.head:
+        return st.st_ino != cur.inode   # nothing written yet: the inode is all there is
     try:
-        if len(cur.head) < HEAD_BYTES:
-            cur.head = _read_head(cur.fh)   # grown since we opened it: learn more of its start
-        if not cur.head:
-            return st.st_ino != cur.inode   # nothing written yet: the inode is all there is
         with path.open("rb") as now:
             return now.read(len(cur.head)) != cur.head
-    except OSError:
-        return True
+    except FileNotFoundError:
+        return True   # renamed away since the stat
 
 
 class Follower:
@@ -203,59 +209,102 @@ class Follower:
     still points at the old file, so its last lines are read before switching to the new
     conn.log. Re-opening by path, as before, lost whatever Zeek wrote between the last poll
     and the rotation.
+
+    A log that can't be read for a moment is tried again on the next poll while the others go on. Measured on the
+    sensor box, December 2026: reading a log on the Windows drive from WSL raised "Cannot allocate memory" three
+    times, and each one ended the alerter. What was read before the error is kept, and the file resumes there.
     """
+
+    REOPEN_EVERY = 30   # failed polls in a row (about a second each) before trying a fresh handle
 
     def __init__(self, log_dirs, from_start: bool = False):
         self.paths = [(d / name, kind) for d in _dirs(log_dirs) for name, kind in LOG_TYPES.items()]
         self.from_start = from_start
         self._open: dict[Path, _Open] = {}
         self._started = False
+        self._failures: dict[Path, int] = {}   # path -> polls in a row that couldn't read it
+        self._late: set[Path] = set()          # unreadable at our first poll: their history is still history
 
     def poll(self) -> list[dict]:
         out: list[dict] = []
         for path, kind in self.paths:
             try:
-                st = path.stat()
-            except FileNotFoundError:
-                st = None
-            cur = self._open.get(path)
-            seen = (st.st_size, st.st_mtime_ns) if st else None
-            if cur and (st is None or ((seen != cur.seen or st.st_ino != cur.inode) and _replaced(cur, path, st))):
-                out += self._tag(self._drain(cur, kind, final=True), path)  # rotated or deleted: finish the old file
-                cur.fh.close()
-                del self._open[path]
-                cur = None
-            if st is None:
-                continue
-            if cur is None:
-                # Files already there when we start: skip history and begin at the end.
-                # Files that appear later (Zeek creates logs lazily, and after rotation): from the top.
-                start = 0 if self.from_start or self._started else st.st_size
-                cur = self._open[path] = _Open(path.open("rb"), st.st_ino, start)
-                cur.head = _read_head(cur.fh)
-            elif os.fstat(cur.fh.fileno()).st_size < cur.offset:
-                # Truncated in place: the file we hold open really did shrink. Its start is the same (`_replaced` said
-                # so), so this is a log rewritten from the top under the same name; drvfs's fstat can't be trusted
-                # alone (see _replaced), but by now the bytes agree.
-                cur.offset = 0
-                cur.head = _read_head(cur.fh)
-            cur.seen, cur.inode = seen, st.st_ino   # the same file, whatever number the mount gives it now
-            out += self._tag(self._drain(cur, kind), path)
+                for rec in self._poll_file(path, kind):
+                    # Which directory a record came from: two endpoint agents (Windows, WSL) log under the same query
+                    # names, so the feed-silence rule tells their feeds apart by it.
+                    rec["_log"] = str(path.parent)
+                    out.append(rec)
+            except OSError as e:
+                self._failed(path, e)
+            else:
+                if n := self._failures.pop(path, 0):
+                    log.info("reading %s again after %d failed poll(s)", path, n)
         self._started = True
         out.sort(key=lambda r: r.get("ts", 0.0))
         return out
 
-    @staticmethod
-    def _tag(recs: list[dict], path: Path) -> list[dict]:
-        """Which directory a record came from: two endpoint agents (Windows, WSL) log under the same query names,
-        so the feed-silence rule tells their feeds apart by it."""
-        for r in recs:
-            r["_log"] = str(path.parent)
-        return recs
+    def _poll_file(self, path: Path, kind: str) -> Iterator[dict]:
+        """One file's new records. An OSError part-way leaves its state so that the next poll carries on from there."""
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            st = None
+        cur = self._open.get(path)
+        seen = (st.st_size, st.st_mtime_ns) if st else None
+        if cur and (st is None or ((seen != cur.seen or st.st_ino != cur.inode) and _replaced(cur, path, st))):
+            yield from self._drain(cur, kind, final=True)  # rotated or deleted: finish the old file
+            cur.fh.close()
+            del self._open[path]
+            cur = None
+        if st is None:
+            return
+        if cur is None:
+            # Files already there when we start: skip history and begin at the end.
+            # Files that appear later (Zeek creates logs lazily, and after rotation): from the top.
+            start = 0 if self.from_start or (self._started and path not in self._late) else st.st_size
+            cur = self._open[path] = _Open(path.open("rb"), st.st_ino, start)
+            self._late.discard(path)
+            cur.head = _read_head(cur.fh)
+        elif os.fstat(cur.fh.fileno()).st_size < cur.offset:
+            # Truncated in place: the file we hold open really did shrink. Its start is the same (`_replaced` said
+            # so), so this is a log rewritten from the top under the same name; drvfs's fstat can't be trusted
+            # alone (see _replaced), but by now the bytes agree.
+            cur.head = _read_head(cur.fh)
+            cur.offset = 0
+        cur.seen, cur.inode = seen, st.st_ino   # the same file, whatever number the mount gives it now
+        yield from self._drain(cur, kind)
+
+    def _failed(self, path: Path, err: OSError) -> None:
+        """Say so once, keep our place, and every REOPEN_EVERY failures try a new handle in case ours went bad."""
+        n = self._failures[path] = self._failures.get(path, 0) + 1
+        if n == 1:
+            log.warning("can't read %s (%s): trying again each second, the other logs go on", path, err)
+        cur = self._open.get(path)
+        if cur is None:
+            if not self._started:
+                self._late.add(path)
+            return
+        if n % self.REOPEN_EVERY:
+            return
+        try:
+            fh = path.open("rb")
+        except OSError:
+            return   # the path is no better: keep the handle we have
+        try:
+            same = fh.read(len(cur.head)) == cur.head
+        except OSError:
+            fh.close()
+            return
+        cur.fh.close()
+        if same:
+            cur.fh = fh   # and the offset stands
+        else:   # rotated meanwhile, and the old file can't be read: the next poll opens the new one from the top
+            fh.close()
+            del self._open[path]
+            log.warning("gave up on the unread end of the old %s after %d failed polls", path, n)
 
     @staticmethod
-    def _drain(cur: _Open, kind: str, final: bool = False) -> list[dict]:
-        out = []
+    def _drain(cur: _Open, kind: str, final: bool = False) -> Iterator[dict]:
         cur.fh.seek(cur.offset)  # binary, so offsets are exact byte counts
         while True:
             raw = cur.fh.readline()
@@ -264,8 +313,7 @@ class Follower:
             cur.offset += len(raw)
             rec = _parse_line(raw.decode(errors="replace"), kind)
             if rec is not None:
-                out.append(rec)
-        return out
+                yield rec
 
     def close(self) -> None:
         for cur in self._open.values():

@@ -1712,6 +1712,41 @@ def test_sessions_a_device_resets_after_data_are_not_a_scan():
     assert run(PortScan(), mixed)[0].facts["failed_pct"] == 50
 
 
+def test_a_vpn_client_measuring_its_relays_is_not_a_scan():
+    """2026-12: every scan case one computer raised in a month (74) was Tailscale probing its ~60 relays."""
+    def hello(i, name="derp1.tailscale.com", dst=None, established=True):
+        return dict(ssl(T0 + i, name, dst=dst or f"203.0.113.{i + 1}"), established=established)
+
+    def probe(i, port=443, dst=None):
+        return conn(T0 + 100 + i * 0.1, dst=dst or f"203.0.113.{i + 1}", port=port, state="S0")
+
+    relays = [hello(i) for i in range(60)]
+    icmp = [dict(probe(i, port=0), proto="icmp", conn_state="OTH") for i in range(60)]
+    assert run(PortScan(), relays + icmp + [probe(i) for i in range(60)]) == []
+    assert len(run(PortScan(), [probe(i) for i in range(60)])) == 1                     # not known as relays: a scan
+    assert len(run(PortScan(), relays + [probe(i, port=22) for i in range(60)])) == 1   # a port relays don't use
+    # a name alone proves nothing: the handshake must complete, under the service's own domain, outside the house
+    assert len(run(PortScan(), [hello(i, established=False) for i in range(60)] + [probe(i) for i in range(60)])) == 1
+    assert len(run(PortScan(), [hello(i, "nottailscale.com") for i in range(60)] + [probe(i) for i in range(60)])) == 1
+    inside = [f"192.168.50.{i + 2}" for i in range(60)]
+    assert len(run(PortScan(), [hello(i, dst=d) for i, d in enumerate(inside)]
+                   + [probe(i, dst=d) for i, d in enumerate(inside)])) == 1
+    learned, later = PortScan(), PortScan()
+    run(learned, relays)
+    later.restore(learned.snapshot())                                                  # kept across a restart
+    assert run(later, [probe(i) for i in range(60)]) == []
+
+
+def test_answered_pings_are_not_failures_but_a_ping_sweep_is_a_scan():
+    def ping(i, orig, resp):   # Zeek's state for every ICMP exchange is OTH
+        return dict(conn(T0 + i * 0.1, dst=f"192.168.50.{i + 2}", port=0, state="OTH", orig_bytes=orig),
+                    proto="icmp", resp_bytes=resp)
+
+    assert run(PortScan(), [ping(i, 15, 15) for i in range(60)]) == []
+    assert len(run(PortScan(), [ping(i, 15, 0) for i in range(60)])) == 1
+    assert len(run(PortScan(), [ping(i, None, None) for i in range(60)])) == 1
+
+
 def test_scan_right_after_a_router_wifi_event_is_capped():
     def wifi(ts, name, mac="aa:bb:cc:dd:ee:21", ip="192.168.50.10"):
         return {"_type": "udm", "ts": ts, "sender": "192.168.50.1", "kind": "cef", "name": name,

@@ -829,9 +829,13 @@ class HostContext:
             fresh = ino != st.st_ino or st.st_size < pos  # first read, or the log was rotated
             if fresh:
                 pos = max(0, st.st_size - LOG_TAIL)
-            with fh:
-                fh.seek(pos)
-                data = fh.read(max(0, st.st_size - pos))
+            try:
+                with fh:
+                    fh.seek(pos)
+                    data = fh.read(max(0, st.st_size - pos))
+            except OSError as e:   # a Windows-drive log under WSL, "Cannot allocate memory" (2026-12-29): next time
+                log.debug("can't read %s: %s", p, e)
+                continue
             end = data.rfind(b"\n") + 1  # leave a half-written last line for next time
             start = data.find(b"\n") + 1 if fresh and pos else 0  # seeked into the middle of a line
             self._addr_pos[str(p)] = (st.st_ino, pos + end)

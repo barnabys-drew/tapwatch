@@ -807,6 +807,36 @@ def test_case_on_the_pcs_new_address_gets_host_context(tmp_path):
     assert c.facts["host_conns"] == 1
 
 
+def test_an_address_log_that_cannot_be_read_is_tried_again(tmp_path, monkeypatch):
+    """2026-12-29: "Cannot allocate memory" reading the Windows agent's log from WSL ended the sensor process."""
+    import pathlib
+
+    log = tmp_path / "osqueryd.results.log"
+    log.write_text(addr_snap(T0, NEW_IP))
+    ctx, real = HostContext(PC, None, [log]), pathlib.Path.open
+
+    def broken(*a, **k):
+        fh = real(*a, **k)
+
+        class Handle:
+            seek = fh.seek
+
+            def read(self, n):
+                raise OSError(12, "Cannot allocate memory")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                fh.close()
+        return Handle()
+
+    monkeypatch.setattr(pathlib.Path, "open", broken)
+    assert ctx.addresses_near(T0) is None
+    monkeypatch.setattr(pathlib.Path, "open", real)
+    assert ctx.addresses_near(T0) == {NEW_IP}
+
+
 def test_follow_this_pc_moves_admin_and_dev_rules(tmp_path, caplog):
     from tapwatch import detectors as det
     from tapwatch.pipeline import Pipeline

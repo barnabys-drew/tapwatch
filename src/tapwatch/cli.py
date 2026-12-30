@@ -143,7 +143,11 @@ def _run_loop(p: Pipeline, args, cfg: dict, log) -> None:
             for case_id, case, _, route in p.process(rec):
                 log.info("#%s %s %s -> %s", case_id, case.detector, case.host, route.value)
         if digest.due(time.time()):
-            p.send_digest()
+            try:  # a mail server that hangs up must not stop the sensor (2026-12-13, 2026-12-22)
+                p.send_digest()
+            except Exception as e:  # noqa: BLE001 - whatever the channel raises
+                digest.retry(time.time())
+                log.error("could not send the daily digest, trying again in %d min: %s", DigestClock.RETRY_S // 60, e)
         while not found.empty():
             try:  # one bad history case must not stop the sensor (review of #324)
                 handled = longhaul.admit(p, found.get_nowait())
@@ -163,13 +167,26 @@ def _run_loop(p: Pipeline, args, cfg: dict, log) -> None:
 
 class DigestClock:
     """Once per UTC day, at or after `hour`. Fires late rather than never if tapwatch starts after
-    the hour; the first check on a fresh start counts as that day's send."""
+    the hour; the first check on a fresh start counts as that day's send. After a failed send, `retry`
+    makes it due again RETRY_S later, the same day or past midnight."""
+
+    RETRY_S = 900
 
     def __init__(self, hour: int):
-        self.hour, self.last_day = hour, None
+        self.hour, self.last_day, self.again = hour, None, None
+
+    def retry(self, now: float) -> None:
+        self.again = now + self.RETRY_S
 
     def due(self, now: float) -> bool:
         t = time.gmtime(now)
+        if self.again is not None:
+            if now < self.again:
+                return False
+            self.again = None
+            if t.tm_hour >= self.hour:
+                self.last_day = (t.tm_year, t.tm_yday)
+            return True
         if t.tm_hour < self.hour or self.last_day == (t.tm_year, t.tm_yday):
             return False
         self.last_day = (t.tm_year, t.tm_yday)

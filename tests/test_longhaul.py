@@ -309,7 +309,7 @@ def test_the_judge_never_takes_a_long_horizon_case_with_another_case_on_the_devi
 # --------------------------------------------------------------- the nightly hook and the command
 
 
-def test_the_summary_thread_queues_cases_and_the_run_loop_raises_them_on_its_own_thread(tmp_path):
+def test_the_summary_thread_queues_cases_and_the_run_loop_raises_them_on_its_own_thread(tmp_path, october):
     path = str(tmp_path / "t.db")
     s = Store(path)
     summaries(s)
