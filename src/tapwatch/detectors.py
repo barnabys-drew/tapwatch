@@ -905,9 +905,21 @@ class PortScan(Detector):
     unanswered attempt 5 s or more after its ts, so an event a moment after the trigger is
     usually in); the same phone's disconnect, logged 215 s later, is not seen, and a device the
     router never mentions is judged on the other facts.
+
+    Tailscale measures its relays (DERP) by pinging and connecting to all of them at once, some 60 hosts, and drops
+    most of the connections: the sweep shape exactly. Measured 2026-12-30: one computer raised 74 scan cases
+    in 30 days that way, 16 of them alerts; replaying those days with the two rules below, the house's 82 scan
+    cases became 4, one of them from before the first relay was learned. Zeek gives every ICMP exchange the state OTH, so an
+    answered ping looked like a silent failure: a ping with bytes both ways is an answered connection. And an address
+    that completed a TLS handshake under a relay service's name (RELAY_DOMAINS) is remembered as a relay: pings and
+    RELAY_PORTS to it count on neither side, any other port still does. An address inside the house is never one.
     """
 
     name = "scan"
+    PERSIST: ClassVar[tuple[str, ...]] = ("relays",)
+    RELAY_DOMAINS: ClassVar[frozenset[str]] = frozenset({"tailscale.com"})
+    RELAY_PORTS: ClassVar[set[int]] = {80, 443, 3478}
+    RELAYS_MAX: ClassVar[int] = 5000        # 115 seen in six days
     FAILED: ClassVar[set[str]] = {"S0", "REJ", "RSTO", "RSTR", "RSTOS0", "SH", "OTH"}
     SILENT: ClassVar[set[str]] = {"S0", "OTH", "SH", "RSTOS0"}  # the target never answered at all
     # Answered, as a scanner would see it. ESTABLISHED (defined below) also holds RSTO/RSTR, but a reset
@@ -937,21 +949,27 @@ class PortScan(Detector):
         self.ok: dict[str, deque] = defaultdict(deque)  # source -> times of its answered connections
         self.cooldown: dict[str, float] = {}
         self.wifi: deque = deque(maxlen=self.WIFI_KEEP)  # (ts, client MAC, client IP, event) from the router
+        self.relays: set[str] = set()   # addresses seen serving RELAY_DOMAINS
 
     def feed(self, rec: dict) -> list[Case]:
         if rec["_type"] == "udm":
             self._wifi_event(rec)
             return []
+        if rec["_type"] == "ssl":
+            self._relay(rec)
+            return []
         if rec["_type"] != "conn":
             return []
         src, dst, ts = rec.get("id.orig_h", ""), rec.get("id.resp_h", ""), rec["ts"]
         proto, port = rec.get("proto") or "tcp", rec.get("id.resp_p")
+        if dst in self.relays and (proto == "icmp" or port in self.RELAY_PORTS):
+            return []  # measuring a VPN service's relays
         if not is_internal(src) or (proto == "udp" and (port in self.DISCOVERY_UDP or (
                 rec.get("id.orig_p") in self.DISCOVERY_REPLY_UDP and dst in self.gateways))):
             return []  # discovery traffic is left out of both sides of failed_pct
         state = rec.get("conn_state")
-        if state in self.ANSWERED or (state in self.RESET and int(rec.get("orig_bytes") or 0) > 0
-                                      and int(rec.get("resp_bytes") or 0) > 0):
+        both_ways = int(rec.get("orig_bytes") or 0) > 0 and int(rec.get("resp_bytes") or 0) > 0
+        if state in self.ANSWERED or (both_ways and (state in self.RESET or proto == "icmp")):
             ok = self.ok[src]
             ok.append(ts)
             while ok and ts - ok[0] > self.window:
@@ -991,6 +1009,15 @@ class PortScan(Detector):
             facts["wifi_event"], facts["wifi_event_age_s"] = wifi
             facts["max_route"] = "digest"
         return [Case(self.name, src, ts, "Possible port or host scan", facts, base_severity=3)]
+
+    def _relay(self, rec: dict) -> None:
+        """Remember an outside address that completed a TLS handshake under a relay service's name."""
+        dst = rec.get("id.resp_h", "")
+        if rec.get("established") and dst not in self.relays and not is_internal(dst) \
+                and suffix_match(rec.get("server_name") or "", self.RELAY_DOMAINS):
+            if len(self.relays) >= self.RELAYS_MAX:
+                self.relays.clear()
+            self.relays.add(dst)
 
     def _wifi_event(self, rec: dict) -> None:
         """Remember a router Wi-Fi client event by the client's MAC and address."""
