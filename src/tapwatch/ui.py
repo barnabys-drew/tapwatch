@@ -969,7 +969,10 @@ def column_chart(values: list[int], labels: list[str], height: int = 170) -> str
             f'{"".join(parts)}</svg>')
 
 
-def render_stats(store: Store, qualify: benchmark.Qualify | None = None, assets: Assets | None = None) -> tuple[str, str]:
+def render_stats(store: Store, qualify: benchmark.Qualify | None = None, assets: Assets | None = None,
+                 now: float | None = None) -> tuple[str, str]:
+    """`now` pins the clock (tests: their cases sit on fixed dates that fall out of the 30-day window)."""
+    now = time.time() if now is None else now
     db = store.db
     total = db.execute("SELECT COUNT(*) FROM cases").fetchone()[0]
     # The owner's dispositions only: a judge auto-close (#204) is counted on its own tile, never as the owner's call.
@@ -999,7 +1002,6 @@ def render_stats(store: Store, qualify: benchmark.Qualify | None = None, assets:
                 if judge_all else ""))
 
     # Cases per hour, last 48 hours
-    now = time.time()
     hour0 = int(now // 3600) - 47
     counts = dict(db.execute("SELECT CAST(first_ts / 3600 AS INTEGER) AS h, COUNT(*) FROM cases WHERE first_ts >= ? "
                              "GROUP BY h", (hour0 * 3600,)).fetchall())
@@ -1118,7 +1120,7 @@ def render_stats(store: Store, qualify: benchmark.Qualify | None = None, assets:
 
     return "Stats", (f'<h1>Stats</h1><p class="sub">The last 30 days, then all time: how much arrives, how fast it '
                      f'gets decided, how noisy each detector is and how far to trust Jev</p>'
-                     f"{_trends(db, assets or Assets())}"
+                     f"{_trends(db, assets or Assets(), now=now)}"
                      f'<h2>All time</h2><div class="tiles">{tiles}</div>'
                      f"<h2>Week by week</h2>{week_html}"
                      f'<h2>Cases per hour · last 48 hours</h2><div class="card">{chart}</div>'
@@ -1136,10 +1138,10 @@ def _hours(h: float | None) -> str:
     return f"{round(h * 60)} min" if h < 1 else f"{h:.1f} h" if h < 48 else f"{h / 24:.1f} days"
 
 
-def _trends(db, assets: Assets) -> str:
+def _trends(db, assets: Assets, now: float | None = None) -> str:
     """The Stats page's top half: 30-day tiles with sparklines, then volume, backlog, waits, hours and the busiest
     devices and detectors (deskstats has the queries)."""
-    d = deskstats.daily(db)
+    d = deskstats.daily(db, now=now)
     first = next((i for i, k in enumerate(d["days"]) if sum(d["routes"][k].values())), len(d["days"]) - 1)
     first = min(first, len(d["days"]) - 7)
     days, routes = d["days"][first:], d["routes"]
@@ -1148,7 +1150,7 @@ def _trends(db, assets: Assets) -> str:
     backlog = [d["backlog"][k] for k in days]
     decided, noise = sum(d["decided"].values()), sum(d["noise"].values())
     noise_daily = [d["noise"][k] / d["decided"][k] if d["decided"][k] else None for k in days]
-    w = deskstats.waits(db)
+    w = deskstats.waits(db, now=now)
     tps = sum(d["true_positives"].values())
     short = [k[5:] for k in days]
 
@@ -1175,12 +1177,12 @@ def _trends(db, assets: Assets) -> str:
                   f'<div><span>still undecided</span><b>{w["undecided"]}</b></div></div>'
                   + ranks([(e(name), "", f"<b>{n}</b>", n / top_wait, "violet") for name, n in w["hist"].items()]))
 
-    hod = deskstats.hour_of_day(db)
+    hod = deskstats.hour_of_day(db, now=now)
     hours_html = ('<div class="legend"><span><i class="k-alert"></i>alert</span><span><i class="k-other"></i>digest and log</span></div>'
                   + stacked_chart([f"{h:02d}" for h in range(24)], [("alert", hod["alert"]), ("other", hod["other"])],
                                   height=200, every=3, width=520))
 
-    devs = deskstats.top(db, "host")
+    devs = deskstats.top(db, "host", now=now)
     most = max([r["cases"] for r in devs] or [1])
 
     def who(r) -> tuple[str, str]:
@@ -1197,14 +1199,14 @@ def _trends(db, assets: Assets) -> str:
         dev_rows.append((f'<a href="{e(bucket(device=r["key"]))}">{name}</a>', sub,
                          f'<b>{r["cases"]}</b>' + (f' · {r["alerts"]} alert{"s" * (r["alerts"] != 1)}' if r["alerts"] else ""),
                          r["cases"] / most, "red" if r["alerts"] else "accent"))
-    dets = deskstats.top(db, "detector", limit=10)
+    dets = deskstats.top(db, "detector", limit=10, now=now)
     most_d = max([r["cases"] for r in dets] or [1])
     det_rows = [(f'<a class="mono" href="{e(bucket(detector=r["key"]))}">{e(r["key"])}</a>', "",
                  f'<b>{r["cases"]}</b>' + (f' · {r["noise"] / r["decided"]:.0%} noise' if r["decided"] else ""),
                  r["cases"] / most_d, "amber" if r["decided"] and r["noise"] / r["decided"] > .9 else "accent")
                 for r in dets]
 
-    disp = deskstats.dispositions(db)
+    disp = deskstats.dispositions(db, now=now)
     total30 = sum(disp.values()) or 1
     names = {"": "undecided", "judge": "closed by the judge"}
     disp_html = ranks([(badge("ai" if k == "judge" else k or "none", names.get(k, label(k))), "",

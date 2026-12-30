@@ -285,8 +285,12 @@ def _observed(c: Case, words: dict) -> str:
         feeds = f.get("feeds") or []
         one = len(feeds) == 1
         what = (f"The {feeds[0]} feed" if one else "The " + ", ".join(feeds) + " feeds") + f" from {f.get('from')}"
-        how = (("has" if one else "have") + " not arrived since tapwatch started" if f.get("never_seen")
-               else f"stopped {f.get('silent_minutes')} minutes ago")
+        if f.get("reminder"):
+            how = f"{'is' if one else 'are'} still not arriving, {f.get('silent_hours')} hours after {'it' if one else 'they'} stopped"
+        elif f.get("never_seen"):
+            how = ("has" if one else "have") + " not arrived since tapwatch started"
+        else:
+            how = f"stopped {f.get('silent_minutes')} minutes ago"
         it, arrives, resumes, them = ("it", "arrives", "resumes", "it") if one else ("they", "arrive", "resume", "them")
         return (f"{what} {how}; {it} normally {arrives} at least every {f.get('limit_minutes')} minutes. "
                 f"Until {it} {resumes}, the rules that read {them} are blind.")
