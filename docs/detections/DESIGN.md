@@ -6,7 +6,7 @@ are built in `src/tapwatch/detectors.py`, and R08 is the code-routed `new_domain
 from these specs, and [ARCHITECTURE.md](../ARCHITECTURE.md) for how cases are routed. R17–R21, the
 first [endpoint rules](#endpoint-rules-r17r21-what-the-pc-itself-says-built-2026-10-15-hostrulespy), were
 designed and built 2026-10-15 in `src/tapwatch/hostrules.py` (issues #26, #27). The rest followed through v0.3
-(released 2026-10-25 as v0.3.0): R22 and R23–R29, R36–R39 and R48 are built, and R49–R51 (Windows protection, USB drives, updates) since. v0.4's long-horizon rules R30–R34
+(released 2026-10-25 as v0.3.0): R22 and R23–R29, R36–R39 and R48 are built, and R49–R51 (Windows protection, USB drives, updates) and R52 (hosts named in threat reports) since. v0.4's long-horizon rules R30–R34
 are built too (`src/tapwatch/longhaul.py`, over the daily summaries). The [summary](#summary) lists every rule with
 its route._
 
@@ -1374,6 +1374,29 @@ listeners, all learned as the first run's inventory. R28 gains `lcmd_miner` (str
 - **Route:** severity 2, the digest, weekly per problem while it lasts; the problem is the indicator. Code-only;
   pairs with nothing.
 
+### R52 A host named in a recent threat report (`reported_ioc`) — **built** 2026-12-29
+- **Threat:** a device here talks to infrastructure a vendor has just published. `ioc_match` only knows one pinned
+  spyware list and what the owner types in.
+- **Data:** `iocs-reported.tsv` (`update-feeds`): hosts and addresses that five vendors' reports wrote defanged in the
+  last 90 days, collected by a program (github.com/barnabys-drew/threat-iocs), with the report's URL. Zeek `dns.log`, `ssl.log` and `conn.log`.
+- **Not `ioc_match`:** a hit there always alerts, can't be suppressed, pairs with host cases and backs long-horizon
+  ones up. That is right for a list someone read before pinning it, and wrong for this one: reports defang honest
+  sites too (the victim, the abused service), and one bad row would page.
+- **Logic (`detectors.load_reported`, `ReportedIOC`):** each row is checked when the list is loaded. Skipped: non-public
+  addresses, sites on the popular list or under one, public suffixes, whole shared platforms (a tenant is kept). With no
+  popular list, no domain is used. One case per device and entry every 7 days (`reported_days`). The file is read
+  again when `update-feeds` replaces it.
+- **Route:** severity 3, code-only, capped at the digest; pairs with nothing. A long-horizon case to the *same
+  destination* still counts it as a second signal, like any other digest case. `detectors: {reported_ioc: {enabled:
+  false}}` turns it off.
+- **Looking back:** `tapwatch lookback` checks the logs still on disk against every threat list, or against hosts named
+  on the command line. It reads raw logs because the summaries keep only base domains and no bare lookups.
+- **Measured** 2026-12-29 on 30 home days (31.8 million dns, ssl and conn records, 415 rows of which 5 were skipped as
+  popular): 0 hits in 28 s. The same scan for a time service found it on 12 devices, so the zero is not a dead matcher.
+- **Expected false positives:** an honest site a report mentioned that is too small for the popular list, and an
+  address since given to someone else (hence the 90 days). Every case links the report.
+- **Safe test:** `tapwatch lookback --zeek-dir DIR HOST` with a host you know was contacted; the self-check scripts R52.
+
 ### Host ↔ network correlation (built 2026-10-17)
 - **Idea:** a host case (R17–R23, what the PC's own agent saw) and a network case (what the wire saw) on the
   same device within five minutes are one story: `certutil` fetched something and a new domain was contacted;
@@ -1465,6 +1488,7 @@ VirusTotal) dropped out. What remains is browsing, which logs only.
 | — | R49 Antivirus or firewall off, signatures stale (built) | `security_products` snapshot | digest; alert when switched off | code-only |
 | — | R50 A USB drive the PC has never seen (built) | `usb_storage` (USBSTOR registry) | digest | code-only |
 | — | R51 Windows Update falling behind (built) | `windows_update` snapshot | digest | code-only |
+| — | R52 A host named in a recent threat report (built) | Zeek + the reported-indicator list | digest | code-only |
 
 ## Host context: owner's agent, agent misused, or attacker (built)
 

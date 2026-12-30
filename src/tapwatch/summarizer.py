@@ -275,6 +275,11 @@ def _observed(c: Case, words: dict) -> str:
         if f["tier"] == "delivery":
             return text + " On its own this is a lead, not proof of infection: that network's ads load on many sites."
         return text + " On its own this is a lead, not proof of infection."
+    if c.detector == "reported_ioc":
+        source = f" ({clean_untrusted(f['report'])})" if f.get("report") else ""
+        return (f"It made a {f['what']} matching {clean_untrusted(f['listed'])}, which a public threat report named{source}. "
+                "The list is collected automatically and reports name honest sites too, so read the report first: on its "
+                "own this is a lead, not proof of infection.")
     if c.detector == "ids_alert":
         return (f"The intrusion detection system matched signature {json.dumps(clean_untrusted(f['signature']))} "
                 f"(category: {f['category'] or 'none'}, IDS severity {f['ids_severity']} of 3 where 1 is worst, "

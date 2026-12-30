@@ -1,3 +1,4 @@
+import os
 import random
 from datetime import datetime, timezone
 
@@ -17,6 +18,8 @@ from tapwatch.detectors import (
     NewDevice,
     NewExternalDomain,
     PortScan,
+    Reported,
+    ReportedIOC,
     RogueDHCP,
     SuricataAlert,
     SuspiciousDNS,
@@ -34,6 +37,8 @@ from tapwatch.detectors import (
     set_local_nets,
     suffix_match,
 )
+from tapwatch.router import Route, route, wants_ai
+from tapwatch.summarizer import Assets, summarize
 from tapwatch.zeek import _parse_line
 
 
@@ -250,6 +255,41 @@ def test_tiered_ioc_hits_alert_on_spyware_and_grade_the_leads():
     assert cases[0].facts["listed"] == "c2.example" and cases[0].facts["tier"] == "cc"
     assert cases[0].title == "Contact with spyware infrastructure on the AdFection / Candiru list (TLS connection)"
     assert "tier" not in cases[3].facts  # your own untiered list: unchanged
+
+
+def test_a_host_named_in_a_report_is_a_digest_lead_once_a_week_per_device():
+    listed = Reported({"198.51.100.66"}, {"evil.example"}, {"evil.example": ("https://blog.example/report", "2026-12-29")})
+    det, day = ReportedIOC(listed), 86400
+    cases = run(det, [dns(T0, "cdn.evil.example"), ssl(T0 + 1, "evil.example"), dns(T0 + 2, "notevil.example"),
+                      dns(T0 + 3, "evil.example", src="192.168.50.11"), conn(T0 + 4, dst="198.51.100.66"),
+                      dns(T0 + 6 * day, "evil.example"), dns(T0 + 8 * day, "evil.example")])
+    assert [(c.host, c.facts["listed"]) for c in cases] == [
+        ("192.168.50.10", "evil.example"), ("192.168.50.11", "evil.example"), ("192.168.50.10", "198.51.100.66"),
+        ("192.168.50.10", "evil.example")]
+    assert cases[0].facts["report"] == "https://blog.example/report" and "read the report first" in summarize(cases[0], Assets())
+    for c in cases:
+        assert not c.must_alert and not wants_ai(c) and route(c, None)[0] is Route.DIGEST
+    # nothing lifts it: a severity bump (R48's open case), a host case next to it, an unsure model
+    loud = cases[0]
+    loud.base_severity = 4
+    assert route(loud, None)[0] is Route.DIGEST
+    loud.facts |= {"correlated_best": "digest", "correlated": [{"id": 1, "detector": "host_temp_exec", "minutes": 1}]}
+    assert route(loud, None)[0] is Route.DIGEST
+
+
+def test_the_reported_list_is_read_again_when_update_feeds_replaces_it(tmp_path):
+    f = tmp_path / "iocs-reported.tsv"
+    f.write_text("old.example\treported\tmedium\tx\n")
+    popular = {"popular.example"}
+    det = next(d for d in build({"reported_iocs_file": str(f)}, popular=popular) if d.name == "reported_ioc")
+    f.write_text("new.example\treported\tmedium\tx\n")
+    os.utime(f, (T0, T0))
+    assert det.tick(T0) == [] and [c.facts["listed"] for c in run(det, [dns(T0, "old.example"), dns(T0, "new.example")])] == ["new.example"]
+    f.unlink()                                      # mid-replacement or deleted: keep what we have
+    det.tick(T0 + 60)
+    assert det.listed.domains == {"new.example"}
+    off = {"reported_iocs_file": str(f), "detectors": {"reported_ioc": {"enabled": False}}}
+    assert all(d.name != "reported_ioc" for d in [*build(off, popular=popular), *build({}, popular=popular)])
 
 
 def test_suricata_severity_one_is_must_alert():

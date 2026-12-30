@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from . import config, vulns
+from .detectors import Reported
 from .models import Case
 from .router import RANK, Route, Thresholds, route
 
@@ -304,6 +305,9 @@ SCENARIOS: list[Scenario] = [
     Scenario("R48 a browser build with a known-exploited bug (digest: patching, not an incident)",
              _inventory("150.0.7000.1"), "vuln_kev", Route.DIGEST, config=VULN_FIXTURE),
     Scenario("quiet: R48 the same browser, patched", _inventory("155.0.8059.85"), "vuln_kev", None, config=VULN_FIXTURE),
+    Scenario("R52 a lookup of a host named in a threat report (digest: the list is a lead)",
+             [dns(T0, "cdn.reported.example")], "reported_ioc", Route.DIGEST,
+             config={"_reported": Reported(domains={"reported.example"})}),
     Scenario("R49 Defender switched off between two hourly checks", _protection_off(), "host_av_off", Route.ALERT),
     Scenario("R50 a USB drive the PC has never seen (digest)", _new_usb(), "host_usb_new", Route.DIGEST),
     Scenario("R51 no Windows update in 40 days (digest)",

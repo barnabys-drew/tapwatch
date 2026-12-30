@@ -473,6 +473,39 @@ def cmd_explain(args, cfg) -> int:
     return 0
 
 
+def cmd_lookback(args, cfg) -> int:
+    """Check the logs still on disk against the threat lists, or against the hosts named on the command line."""
+    from . import lookback
+
+    net = cfg.get("network") or {}
+    detectors.set_local_nets(net.get("local_nets") or ())
+    detectors.set_house_ips(net.get("public_ips"))
+    detectors.set_public_suffixes(cfg.get("public_suffix_file"))
+    if args.indicator:
+        ips, domains, sources = set(), set(), {}
+        for v in args.indicator:
+            v = v.strip().lower().rstrip(".").replace("[.]", ".")
+            (ips if detectors._is_ip(v) else domains).add(v)
+    else:
+        ips, domains, labels = config.iocs(cfg)
+        listed = detectors.load_reported(cfg.get("reported_iocs_file"), config.popular_domains(cfg))
+        sources = {**listed.sources, **{k: (f"the {v['list']} list", "") for k, v in labels.items()}}
+        ips, domains = ips | listed.ips, domains | listed.domains
+    if not ips and not domains:
+        print("no threat lists yet: run `tapwatch update-feeds`, or name a domain or address to look for", file=sys.stderr)
+        return 1
+    until = time.time()
+    since = until - args.days * 86400
+    try:
+        hits = lookback.scan(args.zeek_dir, ips, domains, since, until)
+    except FileNotFoundError:   # Zeek rotated a log between the listing and the read: a fresh listing finds it
+        hits = lookback.scan(args.zeek_dir, ips, domains, since, until)
+    if hits:
+        print(lookback.report(hits, lookback.names(args.zeek_dir, {h.device for h in hits}, since, until), sources))
+    print(f"{len(hits)} match(es) for {len(domains)} domain(s) and {len(ips)} address(es) in the last {args.days:g} days of logs")
+    return 0
+
+
 def cmd_update_feeds(args, cfg) -> int:
     from . import feeds
 
@@ -780,9 +813,16 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--apply", action="store_true", help="create the suggested suppressions and close those cases")
     s.set_defaults(fn=cmd_explain)
 
-    s = sub.add_parser("update-feeds", help="download Tranco, IEEE MAC vendors, IP-to-ASN, UT1 site-category, AdFection IOC and vulnerability (KEV, OSV, NVD) lists (no data sent)")
+    s = sub.add_parser("update-feeds", help="download Tranco, IEEE MAC vendors, IP-to-ASN, UT1 site-category, AdFection IOC, reported-indicator and vulnerability (KEV, OSV, NVD) lists (no data sent)")
     s.add_argument("--dir", help="where to save them (default: feeds_dir, or ./feeds)")
     s.set_defaults(fn=cmd_update_feeds)
+
+    s = sub.add_parser("lookback", help="did any device contact a listed host in the logs still on disk? (reads only)")
+    s.add_argument("indicator", nargs="*", help="a domain or address to look for instead of the threat lists")
+    s.add_argument("--zeek-dir", required=True, action="append", help="log dir (repeatable)")
+    s.add_argument("--days", type=float, default=30, help="how far back (default 30, what zeek_retention_days keeps)")
+    s.set_defaults(fn=cmd_lookback)
+
     s = sub.add_parser("software", help="the endpoint agents' installed software (daily snapshot), and known vulnerabilities in it")
     s.add_argument("--all", action="store_true", help="list every package, not just the products the check knows")
     s.add_argument("--vulns", action="store_true", help="match against the downloaded KEV/OSV/NVD feeds")

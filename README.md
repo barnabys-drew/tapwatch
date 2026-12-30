@@ -64,7 +64,7 @@ The full design, routing rules and trade-offs are in **[docs/ARCHITECTURE.md](do
 
 ## Highlights
 
-- **47 case types (22 network, 5 long-horizon, 20 host)** tuned for homes (table below). Each is plain Python with
+- **48 case types (23 network, 5 long-horizon, 20 host)** tuned for homes (table below). Each is plain Python with
   tests and a written spec. Learned baselines survive restarts and follow the *device* (DHCP
   hostname, then MAC, then IP), so a laptop keeps its history when it moves between addresses.
 - **Sites named by kind.** First contacts, odd TLS sessions and upload spikes carry the kind of
@@ -93,7 +93,7 @@ The full design, routing rules and trade-offs are in **[docs/ARCHITECTURE.md](do
   a network case on the same device only when the host rule names that network rule.
 - **It watches itself.** Every feed it depends on (Zeek's logs, each endpoint agent's frequent
   queries) has a measured longest-allowed silence; a feed that stops is a case within minutes, not a
-  blind spot found days later. `tapwatch selfcheck` replays 37 scripted attack and false-positive
+  blind spot found days later. `tapwatch selfcheck` replays 38 scripted attack and false-positive
   shapes through the detectors as configured and reports a detection rate; CI runs it, and it is one
   command to run after a deploy.
 - **Updates you can undo, installs you can move.** On a checkout install (the Windows installer, the
@@ -157,7 +157,7 @@ a remote-control tool found on a work laptop, which the labels call benign and t
 about; two of its items are a phone's iCloud backup and a work laptop's EDR upload. The earlier run
 (2026-10-13) and what changed are in [eval/RESULTS.md](eval/RESULTS.md). The sample is small, so
 treat it as a sanity check, not a benchmark. The scripted self-check (`tapwatch selfcheck`) stands at
-35/35 attack shapes detected and 5/5 false-positive shapes quiet, and runs on every push to `dev`.
+36/36 attack shapes detected and 5/5 false-positive shapes quiet, and runs on every push to `dev`.
 
 ## What it catches
 
@@ -185,6 +185,7 @@ treat it as a sanity check, not a benchmark. The scripted self-check (`tapwatch 
 | `host_encoded_cmd`, `host_app_shell`, `host_temp_exec`, `host_lolbin`, `host_bad_sig`, `host_persist`, `host_destructive`, `host_recon`, `host_extension`, `host_linux_connect`, `host_linux_cmd`, `host_lsass`, `host_rmm`, `host_tunnel`, `host_staging`, `host_fim` | on a PC with the [osquery agent](agents/README.md) (the tapwatch PC, or one enrolled in [Fleet](docs/setup/fleet.md)): an encoded or download-and-run command, a document app or browser starting a shell, a program in a temp folder, a built-in Windows tool, or a badly signed program connecting out, or a new task, service, startup item, cron job or WMI subscription that runs a script or a shell, a command that removes backups or logs, turns off Defender or adds an account, a burst of discovery commands, a program reading lsass memory, a new browser extension with sensitive access, and on Linux a temp-folder, in-memory or shell connection, a download-and-run, reverse-shell or history-clearing command, and new SSH keys or systemd units; a remote-access tool starting (renamed ones too, by their original file name), a tunnel being opened, files staged or sent somewhere new, and a persistence or privilege file changing (`ld.so.preload`, sudoers, shell start-up files, a file dropped in a Windows Startup folder) (download-and-run command combinations and the four downloader tools, certutil, bitsadmin, mshta and regsvr32, **always alert**) |
 | `slow_beacon`, `slow_upload`, `rare_dest`, `dormant_wake`, `routine_shift` | over weeks of each device's daily summaries, once a device has 14 watched days: one outside host contacted at a steady interval of 2 to 72 hours for days (a slow C2 heartbeat); 100+ MB uploaded to a destination new to the device, a little on most days over two weeks; a network reached with no name that no other device in the house used in 30 days, or a camera, TV or other fixed-function device reaching a country none of its same-kind peers do; a device quiet for 14+ watched days coming back to networks or ports it never used; and a device's active hours, ports or daily volume moving off its own 30-day normal for 3 days running (digest; an alert when another case on the device backs it up within 7 days) |
 | `vuln_kev` | installed software with a known-exploited vulnerability, from the agents' daily software inventory checked against the downloaded CISA KEV, OSV and NVD data (digest; while it's open, the device's other digest-level cases move up a severity level) |
+| `reported_ioc` | a host or address that a public threat report named in the last 90 days, from a list collected automatically and checked against the popular-sites list (digest at most: a lead with a link to the report, not proof) |
 | `ioc_match`, `ids_alert` | your threat lists (**always alert**), the downloaded AdFection / Candiru spyware list (its C&C, validation and Candiru tiers **always alert**; its ad-delivery and older-campaign tiers are graded leads), and Suricata alerts if you run it |
 
 Design notes and rule specs (Sigma and SQL) are in [docs/detections/](docs/detections/DESIGN.md).
@@ -253,7 +254,8 @@ eval/replay.sh eval/data/synthetic.pcap eval/out/synthetic        # Zeek in Dock
 | `tapwatch longhaul [--mature-days N] [--stats] [--as-of DAY]` | the long-horizon rules (R30–R34) over the summaries as they stand, or as the night after DAY saw them: what they would raise and how it would route, storing nothing (`run` raises them each night) |
 | `tapwatch mark 42 fp` | close case 42 as a false (`fp`) or true (`tp`) positive |
 | `tapwatch update` | move to the newest release (`--check` only looks): shows what changed, installs, runs the self-check, restarts what the change needs and runs doctor, and goes back to the old version if any of it fails. The daily digest says when there's a newer release. Windows: double-click `update-windows.cmd` |
-| `tapwatch update-feeds` | refresh the public lists: Tranco, IEEE MAC vendors, iptoasn, UT1 site categories, the Public Suffix List, the AdFection / Candiru indicators, 30 days of newly registered domains, and the vulnerability data for the agents' software (CISA KEV, OSV, NVD). `service install` runs it daily |
+| `tapwatch update-feeds` | refresh the public lists: Tranco, IEEE MAC vendors, iptoasn, UT1 site categories, the Public Suffix List, the AdFection / Candiru indicators, hosts named in recent threat reports, 30 days of newly registered domains, and the vulnerability data for the agents' software (CISA KEV, OSV, NVD). `service install` runs it daily |
+| `tapwatch lookback --zeek-dir DIR [HOST ...]` | did any device contact a host on the threat lists, or the ones you name, in the logs still on disk (30 days)? Reads only |
 | `tapwatch software [--vulns]` | each endpoint agent's installed software from its daily snapshot, and with `--vulns` what the downloaded vulnerability data matches |
 | `tapwatch syslog` | receive the router's CEF syslog into `udm.log` |
 | `tapwatch service install` | install systemd user services (alerter, case desk, watchdog; `--capture-iface` adds capture, `--syslog` the router syslog listener) |
@@ -261,7 +263,7 @@ eval/replay.sh eval/data/synthetic.pcap eval/out/synthetic        # Zeek in Dock
 | `tapwatch explain [--apply]` | find repeat cases host context explains, and suggest or apply suppressions (the case desk's suppressions page lists the same suggestions with an Apply button) |
 | `tapwatch replay` / `tapwatch eval` | push finished logs through the pipeline, or score rules-only vs Jev on labelled traffic |
 | `tapwatch import-state FILE` | take over another computer's install from the file `deploy/export-state.sh` made |
-| `tapwatch selfcheck` | detection rate on 37 scripted attack and false-positive shapes, rules only; exit 1 on a regression |
+| `tapwatch selfcheck` | detection rate on 38 scripted attack and false-positive shapes, rules only; exit 1 on a regression |
 | `tapwatch benchmark` | week-by-week noise rate, Jev agreement, host-context accuracy and the judge's scorecard from the case desk, as Markdown (`--judge-replay` scores the judge over history before there's shadow data) |
 | `tapwatch judge closed` / `tapwatch judge undo 42` | list everything the judge auto-closed and any back-off, or reopen case 42 the way the desk's Undo does (auto-close is off unless `judge.auto_close` is on in config.yaml; see its comments) |
 | `tapwatch doctor [--send]` | check every part of the install (capture, mirror port, router logs, agents, alerts, AI keys, lists, disk, the Windows side) and say how to fix what isn't working; `--send` adds a test alert |
@@ -336,7 +338,7 @@ tools/               personal-data gate, demo case desk
 | Doc | What's in it |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | data flow, components, routing guardrails, host context, security model, design decisions |
-| [docs/detections/DESIGN.md](docs/detections/DESIGN.md) | the detection catalogue (R01–R34, R36–R39, R48–R51), with measured baselines and how Jev is used |
+| [docs/detections/DESIGN.md](docs/detections/DESIGN.md) | the detection catalogue (R01–R34, R36–R39, R48–R52), with measured baselines and how Jev is used |
 | [docs/detections/rules/](docs/detections/rules/README.md) | Sigma and DuckDB SQL versions of the rules |
 | [eval/RESULTS.md](eval/RESULTS.md) | eval method, numbers, tuning history and caveats |
 | [docs/setup/](docs/README.md#setup-guides) | a UniFi office, mirror port, router syslog, Windows, Fleet, account check |
