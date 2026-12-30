@@ -10,6 +10,7 @@ from conftest import conn, dhcp, dns, ssl, write_logs
 from tapwatch import cli, detectors, history, zeek
 from tapwatch.store import Store
 
+pytestmark = pytest.mark.usefixtures("october")
 DAY = date(2026, 9, 21)
 CFG = {"timezone": "UTC"}
 START, END = history.bounds(DAY, history.zone(CFG))
