@@ -3,11 +3,14 @@
 import html
 from datetime import datetime, timedelta
 
+import pytest
+
 from tapwatch import deskstats, ui
 from tapwatch.models import Case, Route
 from tapwatch.store import Store
 from tapwatch.summarizer import Assets
 
+pytestmark = pytest.mark.usefixtures("october")
 NOW = datetime(2026, 10, 20, 12, 0).timestamp()   # local noon
 DAY, HOUR = 86400, 3600
 

@@ -5,10 +5,26 @@ Addresses use documentation ranges: 192.168.50.0/24 inside, 203.0.113.0/24 and
 """
 
 import json
+from datetime import datetime
 
 import pytest
 
 T0 = 1_790_000_000.0
+
+
+@pytest.fixture
+def october(monkeypatch):
+    """The fixtures' days are in September and October 2026, and history.summarize deletes what is past its 90 days by
+    today's date: from 2026-12-20 that deleted the fixtures. Hold the date for the tests that go through it."""
+    from tapwatch import deskstats, history
+
+    class Then(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 20, 12, tzinfo=tz)
+
+    monkeypatch.setattr(history, "datetime", Then)
+    monkeypatch.setattr(deskstats.time, "time", lambda: Then.now().timestamp())
 
 
 def conn(ts, src="192.168.50.10", dst="203.0.113.5", port=443, state="SF", orig_bytes=500, service="ssl"):
