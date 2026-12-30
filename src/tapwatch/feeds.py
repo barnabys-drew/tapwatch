@@ -8,6 +8,7 @@ and renamed into place, so a failed download never leaves a half-written list be
   ip2asn-v4.tsv.gz   iptoasn.com IP range -> network (ASN) and country, for IoT drift (R02)
   public_suffix_list.dat  the Public Suffix List, for registrable domains (bbc.co.uk, not co.uk)
   iocs-adfection.tsv  AdFection / Candiru spyware indicators, tiered, for ioc_match
+  iocs-reported.tsv   hosts and addresses named in recent public threat reports, for reported_ioc and `lookback`
   nrd/YYYY-MM-DD.txt  newly registered domains, one file per day for the last 30 days, for new_domain (R08)
   kev.json, osv-*.tsv.gz, nvd-ranges.json   known-exploited and distro vulnerability data for the software
                      inventory (vulns.py), fetched only for what the agents report installed
@@ -48,6 +49,14 @@ IOC_FEEDS = {
     "iocs-adfection.tsv": ("https://github.com/interplains/zero-breach/releases/download/v0.1.6/adfection_iocs.txt",
                            "c9801e3ba37376535a676d9938d65550bcaa5478578cb80a6dd09eb2ac402d38"),
 }
+
+# Hosts and addresses that public threat reports (Talos, Google, Microsoft, Unit 42, The DFIR Report) named in the last
+# 90 days, collected by a program: indicator<TAB>tier<TAB>confidence<TAB>report URL<TAB>first listed. It
+# changes as reports come out, so it can't be pinned like IOC_FEEDS, and nothing about it is trusted enough to alert: reported_ioc
+# (R52) is held to the digest and detectors.load_reported checks every row. Here the file only has to look right.
+REPORTED_FILE = "iocs-reported.tsv"
+REPORTED_URL = "https://raw.githubusercontent.com/barnabys-drew/threat-iocs/main/iocs.tsv"
+REPORTED_MAX = 20_000   # rows; 415 on 2026-12-29
 
 # Domain categories: the UT1 blacklists (Université Toulouse Capitole, CC BY-SA), one small archive per
 # category with a `<category>/domains` member. Only the categories a home network's cases turn on; the
@@ -131,6 +140,16 @@ def categories_feed(fetch=_fetch, existing: Path | None = None) -> tuple[bytes, 
     if failed:
         note += "; failed: " + ", ".join(failed)
     return (head + body).encode(), note
+
+
+def reported_feed(fetch=_fetch) -> tuple[bytes, str]:
+    """The reported-indicator list: (file bytes, report line). A page that isn't the list (an error page, a row of
+    another tier) raises, so the old file stays."""
+    data = fetch(REPORTED_URL)
+    rows = [line.split("\t") for line in data.decode("utf-8").splitlines() if line.strip() and not line.startswith("#")]
+    if not rows or len(rows) > REPORTED_MAX or any(len(r) < 4 or r[1] != "reported" for r in rows):
+        raise ValueError("not the reported-indicator list, list not replaced")
+    return data, f"ok, {len(rows)} indicators"
 
 
 def vuln_feeds(d: Path, ecosystems: dict[str, set[str]], fetch=_fetch, sleep=None) -> dict[str, str]:
@@ -269,6 +288,11 @@ def update(directory: str, fetch=_fetch, ecosystems: dict[str, set[str]] | None 
             report[name] = f"ok, {rows} indicators"
         except Exception as e:  # noqa: BLE001 - as above
             report[name] = f"failed: {e}"
+    try:
+        data, report[REPORTED_FILE] = reported_feed(fetch)
+        _write(d / REPORTED_FILE, data)
+    except Exception as e:  # noqa: BLE001 - as above
+        report[REPORTED_FILE] = f"failed: {e}"
     try:
         report[NRD_DIR + "/"] = nrd_feed(d, fetch)
     except Exception as e:  # noqa: BLE001 - as above

@@ -1749,6 +1749,8 @@ PAIRS: dict[str, frozenset[str]] = {
 # A test holds every network rule to PAIRS or this set, so a new one can't be left out by accident.
 NEVER_PAIRED = frozenset({"new_device", "identity", "gateways", "mgmt_access", "cleartext_auth", "rogue_dhcp",
                           "dns_bypass", "iot_drift", "udm_admin", "feed_silence", "off_hours", "upload_stopped",
+                          # R52's list is collected by a program: a lead must not turn a host digest item into an alert
+                          "reported_ioc",
                           # R30-R34 decide over weeks, so a five-minute pairing means nothing: longhaul.backers looks
                           # for another signal on the device over 7 days instead (router.long_horizon)
                           "slow_beacon", "slow_upload", "rare_dest", "dormant_wake", "routine_shift"})

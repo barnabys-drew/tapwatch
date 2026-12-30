@@ -16,7 +16,7 @@ import statistics
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
@@ -444,6 +444,26 @@ IOC_TIERS = {
 }
 
 
+def listed_name(name: str, domains) -> str | None:
+    """The entry of `domains` that `name` falls under (itself or a parent domain), most specific first."""
+    parts = name.lower().rstrip(".").split(".")
+    return next((d for i in range(len(parts)) if (d := ".".join(parts[i:])) in domains), None)
+
+
+def listed_contact(rec: dict, ips, domains) -> tuple[str, str, str] | None:
+    """(what was contacted, the listed entry, the kind of contact) when a LAN device's record matches, else None."""
+    if not is_internal(rec.get("id.orig_h", "")):
+        return None
+    kind = rec["_type"]
+    if kind == "conn" and rec.get("id.resp_h") in ips:
+        return rec["id.resp_h"], rec["id.resp_h"], "address"
+    if kind == "dns" and rec.get("query") and (entry := listed_name(rec["query"], domains)):
+        return rec["query"], entry, "domain lookup"
+    if kind == "ssl" and rec.get("server_name") and (entry := listed_name(rec["server_name"], domains)):
+        return rec["server_name"], entry, "TLS connection"
+    return None
+
+
 class IOCMatch(Detector):
     """Traffic to an address or domain on a threat-intel list. An untiered entry, or one on a tier that marks
     spyware infrastructure, always alerts. The ad-delivery and older-campaign tiers of the AdFection list are
@@ -457,25 +477,11 @@ class IOCMatch(Detector):
         self.domains = {d.lower().rstrip(".") for d in domains}
         self.labels = labels or {}
 
-    def _domain_hit(self, name: str) -> str | None:
-        """The listed entry `name` falls under (itself or a parent domain), most specific first."""
-        parts = name.lower().rstrip(".").split(".")
-        return next((d for i in range(len(parts)) if (d := ".".join(parts[i:])) in self.domains), None)
-
     def feed(self, rec: dict) -> list[Case]:
-        src = rec.get("id.orig_h", "")
-        if not is_internal(src):
+        found = listed_contact(rec, self.ips, self.domains)
+        if found is None:
             return []
-        kind = rec["_type"]
-        hit, entry, what = None, None, ""
-        if kind == "conn" and rec.get("id.resp_h") in self.ips:
-            hit, entry, what = rec["id.resp_h"], rec["id.resp_h"], "address"
-        elif kind == "dns" and rec.get("query") and (entry := self._domain_hit(rec["query"])):
-            hit, what = rec["query"], "domain lookup"
-        elif kind == "ssl" and rec.get("server_name") and (entry := self._domain_hit(rec["server_name"])):
-            hit, what = rec["server_name"], "TLS connection"
-        if hit is None:
-            return []
+        hit, entry, what = found
         facts = {"what": what, "port": rec.get("id.resp_p"), **dests(rec.get("id.resp_h"))}
         title, must, sev = f"Contact with threat-intel listed {what}", True, 5
         label = self.labels.get(entry)
@@ -484,7 +490,101 @@ class IOCMatch(Detector):
             facts |= {"list": label["list"], "tier": label["tier"], "tier_means": desc, "listed": entry,
                       "confidence": label["confidence"], "list_source": label["source"]}
             title = f"Contact with {'spyware infrastructure' if must else 'a host'} on the {label['list']} list ({what})"
-        return [Case(self.name, src, rec["ts"], title, facts, [hit], must_alert=must, base_severity=sev)]
+        return [Case(self.name, rec["id.orig_h"], rec["ts"], title, facts, [hit], must_alert=must, base_severity=sev)]
+
+
+@dataclass
+class Reported:
+    """The hosts and addresses named in recent public threat reports (feeds.REPORTED_FILE), vetted by load_reported."""
+    ips: set[str] = field(default_factory=set)
+    domains: set[str] = field(default_factory=set)
+    sources: dict[str, tuple[str, str]] = field(default_factory=dict)  # entry -> (the report's URL, first listed)
+    skipped: int = 0
+
+
+def load_reported(path: str | None, popular: set[str]) -> Reported:
+    """Read the list: indicator, tier, confidence, report URL, first-listed date, tab separated, '#' comments.
+
+    It is collected automatically, and reports name honest sites too (the victim's, the service that was abused), so
+    each row is checked here as well: LAN and other non-public addresses, sites on the popular list, public suffixes
+    and whole shared platforms (`r2.dev`; its tenant `pub-1234.r2.dev` is kept) are skipped. Without the popular list
+    there is nothing to check a domain against, so only the addresses are read. Of 415 rows on 2026-12-29, 5 were
+    popular sites, `update.easeus.com` and `activate.uhc.com` among them."""
+    out = Reported()
+    if not path or not Path(path).exists():
+        return out
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        cols = [c.strip() for c in line.split("#", 1)[0].split("\t")]
+        v = cols[0].lower().rstrip(".")
+        if not v:
+            continue
+        try:
+            ip = ipaddress.ip_address(v)
+        except ValueError:
+            platform = v in SHARED_PLATFORMS or v in PSL_PRIVATE or v in PSL_PRIVATE_WILDCARDS
+            known = v in popular or (base_domain(v) in popular and not shared_platform(v))
+            if not popular or "." not in v or platform or known or v in PSL_RULES or v in PUBLIC_SUFFIXES:
+                out.skipped += 1
+                continue
+            out.domains.add(v)
+        else:
+            v = str(ip)
+            if not ip.is_global or ip.is_multicast or is_internal(v):
+                out.skipped += 1
+                continue
+            out.ips.add(v)
+        out.sources[v] = (cols[3] if len(cols) > 3 else "", cols[4] if len(cols) > 4 else "")
+    return out
+
+
+class ReportedIOC(Detector):
+    """R52. Traffic to a host or address named in a recent public threat report.
+
+    Kept apart from ioc_match on purpose. That list is curated and pinned, so a hit always alerts and backs other
+    cases up; this one is collected by a program and nobody reads it first, so a hit is a lead: the digest at most, once per
+    device and entry every `reported_days`, and it pairs with no host case (hostrules.NEVER_PAIRED).
+    """
+
+    name = "reported_ioc"
+    PERSIST: ClassVar[tuple[str, ...]] = ("reported",)
+    DEVICE_KEYED: ClassVar[tuple[str, ...]] = ("reported",)
+
+    def __init__(self, listed: Reported, path: str | None = None, popular: set[str] | None = None,
+                 reported_days: float = 7):
+        self.listed, self.path, self.popular = listed, path, popular or set()
+        self.reported_s = reported_days * 86400
+        self.reported: dict[tuple[str, str], float] = {}
+        self._mtime = self._stamp()
+
+    def _stamp(self) -> float | None:
+        try:
+            return Path(self.path).stat().st_mtime if self.path else None
+        except OSError:
+            return None
+
+    def tick(self, now: float) -> list[Case]:
+        """update-feeds replaces the file every day while the alerter runs for weeks: read it again when it changes."""
+        stamp = self._stamp()
+        if stamp is not None and stamp != self._mtime:
+            self._mtime, self.listed = stamp, load_reported(self.path, self.popular)
+            log.info("reported indicators reloaded: %d addresses, %d domains", len(self.listed.ips), len(self.listed.domains))
+        return []
+
+    def feed(self, rec: dict) -> list[Case]:
+        found = listed_contact(rec, self.listed.ips, self.listed.domains)
+        if found is None:
+            return []
+        hit, entry, what = found
+        ts, key = rec["ts"], (self.dev_key(rec["id.orig_h"]), entry)
+        if still_reported(self.reported, key, ts, self.reported_s):
+            return []
+        self.reported = prune_reported(self.reported, ts, self.reported_s)
+        self.reported[key] = ts
+        report, listed_on = self.listed.sources.get(entry, ("", ""))
+        facts = {"what": what, "port": rec.get("id.resp_p"), **dests(rec.get("id.resp_h")), "listed": entry,
+                 "report": report, "listed_on": listed_on, "max_route": "digest"}
+        return [Case(self.name, rec["id.orig_h"], ts, f"Contact with a host named in a threat report ({what})", facts, [hit],
+                     base_severity=3)]
 
 
 # -------------------------------------------------------------------- Suricata
@@ -3014,6 +3114,11 @@ def build(cfg: dict, ioc_ips: set[str] | None = None, ioc_domains: set[str] | No
                                 router=router))
     if ioc_ips or ioc_domains:
         dets.insert(0, IOCMatch(ioc_ips or set(), ioc_domains or set(), ioc_labels))
+    ri = dict(d.get("reported_ioc") or {})
+    path = cfg.get("reported_iocs_file")
+    listed = cfg.get("_reported") or load_reported(path, popular or set())   # _reported: selfcheck's own list
+    if ri.pop("enabled", True) and (path or listed.ips or listed.domains):
+        dets.append(ReportedIOC(listed, path, popular, **ri))
     for det in dets:
         det.ident = identity  # per-device baselines follow the device, not the address (Detector.dev_key)
     return dets

@@ -11,6 +11,7 @@ feeds_dir: /config/feeds             # `tapwatch update-feeds` downloads the pub
 # newly_registered_dir: nrd           # newly registered domains, one file a day for 30 days (R08, #18)
 # public_suffix_file: public_suffix_list.dat   # Public Suffix List, ICANN rules (registrable domains)
 # adfection_iocs_file: iocs-adfection.tsv      # AdFection / Candiru spyware indicators, read with ioc_file
+# reported_iocs_file: iocs-reported.tsv        # hosts named in recent public threat reports (reported_ioc, digest only)
 
 typesafe:
   enabled: true                      # false = rules only, nothing leaves the network
@@ -176,6 +177,7 @@ detectors:
   dns_anomaly: {window: 600, nx_threshold: 25, random_threshold: 15}   # also: nx_min_names 5, tunnel_queries 200, tunnel_label_len 30
   scan: {window: 60, threshold: 50}
   upload_spike: {multiple: 10, floor_bytes: 500000000}
+  # reported_ioc: {enabled: false}   # hosts named in recent threat reports (R52); also: reported_days 7
   new_domain: {window: 300}          # new domains per device are grouped into one case per window; a window of
                                      # only popular, readable names opens none (report_popular: true to keep them),
                                      # nor one of only routine kinds of site backed by the offline list or another

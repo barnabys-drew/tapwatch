@@ -22,6 +22,12 @@ IOC_LIST = ("# as-of: 2026-10-18\n"
             + "ab" * 32 + "\tsample\tprimary\tmsft\n").encode()
 
 
+# The reported-indicator list: indicator, tier, confidence, report, first listed.
+REPORTED_LIST = ("# leads, not proof\n" + "".join(f"{v}\treported\tmedium\thttps://blog.example/report\t2026-12-29\n" for v in (
+    "8.8.4.4", "evil.example", "10.0.0.5", "192.168.1.9", "224.0.0.1", "shop.popular.example", "popular.example", "r2.dev",
+    "pub-1234.r2.dev", "co.uk", "localhost"))).encode()
+
+
 @pytest.fixture(autouse=True)
 def pinned_ioc_list(monkeypatch):
     """Pin the IOC feed to the fixture above, the way feeds.IOC_FEEDS pins the real release."""
@@ -52,6 +58,8 @@ def fake_fetch(url):
         return KEV
     if url.startswith("https://iocs.example/"):
         return IOC_LIST
+    if url == feeds.REPORTED_URL:
+        return REPORTED_LIST
     if "ut-capitole" in url:
         cat = url.rsplit("/", 1)[1].removesuffix(".tar.gz")
         return ut1_archive(cat, [f"{cat}.example", f"two.{cat}.example"])
@@ -194,6 +202,30 @@ def test_iocs_reads_your_list_and_the_tiered_feed(tmp_path):
     assert labels["c2.example"] == {"list": "AdFection / Candiru", "tier": "cc", "confidence": "primary",
                                     "source": "citizenlab"}
     assert labels["198.51.100.66"]["tier"] == "candiru-ip" and "bad.example" not in labels
+
+
+def test_the_reported_list_is_replaced_only_by_something_that_looks_like_it(tmp_path):
+    assert feeds.update(str(tmp_path), fetch=fake_fetch)["iocs-reported.tsv"] == "ok, 11 indicators"
+    good = (tmp_path / "iocs-reported.tsv").read_bytes()
+    for bad in (b"<html>rate limited</html>", b"", b"# only a header\n", b"evil.example\tcc\tprimary\tx\t2026-12-29\n",
+                b"evil.example\treported\tmedium\tx\n" * (feeds.REPORTED_MAX + 1), b"\xff\xfe"):
+        report = feeds.update(str(tmp_path), fetch=lambda url, bad=bad: bad if url == feeds.REPORTED_URL else fake_fetch(url))
+        assert report["iocs-reported.tsv"].startswith("failed:"), bad[:40]
+        assert (tmp_path / "iocs-reported.tsv").read_bytes() == good
+
+
+def test_reported_rows_are_checked_against_the_popular_list_and_never_reach_ioc_match(tmp_path):
+    from tapwatch.detectors import load_reported
+
+    feeds.update(str(tmp_path), fetch=fake_fetch)
+    cfg = config.with_feeds({"feeds_dir": str(tmp_path)})
+    listed = load_reported(cfg["reported_iocs_file"], {"popular.example", "r2.dev"})
+    assert listed.ips == {"8.8.4.4"} and listed.domains == {"evil.example", "pub-1234.r2.dev"} and listed.skipped == 8
+    assert listed.sources["evil.example"] == ("https://blog.example/report", "2026-12-29")
+    unchecked = load_reported(cfg["reported_iocs_file"], set())      # no popular list: nothing to check a domain against
+    assert unchecked.domains == set() and unchecked.ips == {"8.8.4.4"}
+    ips, domains, _ = config.iocs(cfg)       # the always-alert lists
+    assert "8.8.4.4" not in ips and "evil.example" not in domains
 
 
 def test_nrd_keeps_a_rolling_30_days_and_finds_archived_days(tmp_path):

@@ -40,6 +40,8 @@ CODE_ONLY = {"new_domain",
              "host_destructive", "host_recon", "host_extension", "host_linux_connect",
              "host_linux_cmd", "host_lsass", "host_rmm",
              "host_tunnel", "host_staging", "host_fim", "host_av_off", "host_usb_new", "host_patch",
+             # R52: being named in a report is a fact, and "is this domain bad?" is the question Jev is never asked.
+             "reported_ioc",
              # R48: whether a version is inside a known-exploited range is a fact from the feeds, never a judgement.
              "vuln_kev",
              # R30-R34 (longhaul.py): weeks of timing, byte counts, prevalence and score distributions are arithmetic,
